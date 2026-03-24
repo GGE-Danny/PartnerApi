@@ -16,8 +16,18 @@ namespace MerchantPortal.API.Repositories
         {
             var query = _dbContext.Set<ApiCall>().AsNoTracking().AsQueryable();
 
+            // Channel filter: check DB column OR ChannelId inside RequestParam JSON
             if (!string.IsNullOrWhiteSpace(filter.Channel))
-                query = query.Where(x => x.Channel == filter.Channel);
+            {
+                var ch = filter.Channel;
+                query = query.Where(x =>
+                    x.Channel == ch ||
+                    (x.Channel == null && x.RequestParam != null && (
+                        x.RequestParam.Contains("\"ChannelId\":\"" + ch + "\"") ||
+                        x.RequestParam.Contains("\"ChannelId\": \"" + ch + "\"") ||
+                        x.RequestParam.Contains("\"channelId\":\"" + ch + "\"") ||
+                        x.RequestParam.Contains("\"channelId\": \"" + ch + "\""))));
+            }
 
             if (!string.IsNullOrWhiteSpace(filter.ResponseCode))
                 query = query.Where(x => x.ResponseCode == filter.ResponseCode);
@@ -46,9 +56,9 @@ namespace MerchantPortal.API.Repositories
             query = filter.SortBy?.ToLower() switch
             {
                 "responsecode" => filter.SortDesc ? query.OrderByDescending(x => x.ResponseCode) : query.OrderBy(x => x.ResponseCode),
-                "amount"       => filter.SortDesc ? query.OrderByDescending(x => x.Amount) : query.OrderBy(x => x.Amount),
-                "channel"      => filter.SortDesc ? query.OrderByDescending(x => x.Channel) : query.OrderBy(x => x.Channel),
-                _              => filter.SortDesc ? query.OrderByDescending(x => x.RequestDate) : query.OrderBy(x => x.RequestDate),
+                "amount" => filter.SortDesc ? query.OrderByDescending(x => x.Amount) : query.OrderBy(x => x.Amount),
+                "channel" => filter.SortDesc ? query.OrderByDescending(x => x.Channel ?? "ZZZZZ") : query.OrderBy(x => x.Channel ?? "ZZZZZ"),
+                _ => filter.SortDesc ? query.OrderByDescending(x => x.RequestDate) : query.OrderBy(x => x.RequestDate),
             };
 
             var totalCount = query.Count();
@@ -78,7 +88,16 @@ namespace MerchantPortal.API.Repositories
                 query = query.Where(x => x.RequestDate <= dateTo.Value);
 
             if (!string.IsNullOrWhiteSpace(channel))
-                query = query.Where(x => x.Channel == channel);
+            {
+                var ch = channel;
+                query = query.Where(x =>
+                    x.Channel == ch ||
+                    (x.Channel == null && x.RequestParam != null && (
+                        x.RequestParam.Contains("\"ChannelId\":\"" + ch + "\"") ||
+                        x.RequestParam.Contains("\"ChannelId\": \"" + ch + "\"") ||
+                        x.RequestParam.Contains("\"channelId\":\"" + ch + "\"") ||
+                        x.RequestParam.Contains("\"channelId\": \"" + ch + "\""))));
+            }
 
             var total = query.Count();
             var successCount = query.Count(x => x.ResponseCode == "200");
@@ -94,24 +113,24 @@ namespace MerchantPortal.API.Repositories
                 ? responseTimes.Average(x => (x.ReponseTime!.Value - x.RequestDate!.Value).TotalMilliseconds)
                 : 0;
 
-            var byChannel = query
-                .GroupBy(x => x.Channel)
-                .Select(g => new
-                {
-                    Channel = g.Key,
-                    Count = g.Count(),
-                    SuccessCount = g.Count(x => x.ResponseCode == "200"),
-                    TotalAmount = g.Where(x => x.Amount.HasValue).Sum(x => x.Amount!.Value)
-                })
-                .ToList()
+            // Materialize for in-memory channel resolution, then group
+            var materialized = query
+                .Select(x => new { x.Channel, x.RequestParam, x.ResponseCode, x.Amount })
+                .ToList();
+
+            var byChannel = materialized
+                .GroupBy(x => !string.IsNullOrWhiteSpace(x.Channel)
+                    ? x.Channel
+                    : ExtractChannelIdFromJson(x.RequestParam) ?? "UNKNOWN")
                 .Select(g => new ChannelBreakdown
                 {
-                    Channel = g.Channel ?? "GTWORLD",
-                    Count = g.Count,
-                    SuccessCount = g.SuccessCount,
-                    FailCount = g.Count - g.SuccessCount,
-                    TotalAmount = g.TotalAmount
+                    Channel = g.Key!,
+                    Count = g.Count(),
+                    SuccessCount = g.Count(x => x.ResponseCode == "200"),
+                    FailCount = g.Count() - g.Count(x => x.ResponseCode == "200"),
+                    TotalAmount = g.Where(x => x.Amount.HasValue).Sum(x => x.Amount!.Value)
                 })
+                .OrderByDescending(x => x.Count)
                 .ToList();
 
             var hourlyVolume = query
@@ -134,11 +153,31 @@ namespace MerchantPortal.API.Repositories
             };
         }
 
-        public List<string> GetDistinctChannels() =>
-            _dbContext.Set<ApiCall>().AsNoTracking()
+        public List<string> GetDistinctChannels()
+        {
+            // Get channels from the DB column (non-null records)
+            var dbChannels = _dbContext.Set<ApiCall>().AsNoTracking()
                 .Where(x => x.Channel != null)
                 .Select(x => x.Channel!)
-                .Distinct().OrderBy(x => x).ToList();
+                .Distinct().ToList();
+
+            // Get ChannelId from RequestParam JSON for NULL channel records
+            var nullChannelRecords = _dbContext.Set<ApiCall>().AsNoTracking()
+                .Where(x => x.Channel == null && x.RequestParam != null)
+                .Select(x => x.RequestParam!)
+                .ToList();
+
+            var jsonChannels = nullChannelRecords
+                .Select(json => ExtractChannelIdFromJson(json))
+                .Where(c => c != null)
+                .Select(c => c!)
+                .Distinct();
+
+            return dbChannels.Union(jsonChannels)
+                .Distinct()
+                .OrderBy(x => x)
+                .ToList();
+        }
 
         public List<string> GetDistinctEndpoints() =>
             _dbContext.Set<ApiCall>().AsNoTracking()
@@ -157,7 +196,7 @@ namespace MerchantPortal.API.Repositories
             var dto = new TransactionDto
             {
                 Id = e.Id,
-                Channel = e.Channel ?? "GTWORLD",
+                Channel = ResolveChannel(e),
                 EndPoint = e.EndPoint,
                 RequestDate = e.RequestDate,
                 ResponseCode = e.ResponseCode,
@@ -180,7 +219,7 @@ namespace MerchantPortal.API.Repositories
             var dto = new TransactionDetailDto
             {
                 Id = e.Id,
-                Channel = e.Channel ?? "GTWORLD",
+                Channel = ResolveChannel(e),
                 EndPoint = e.EndPoint,
                 RequestDate = e.RequestDate,
                 ResponseCode = e.ResponseCode,
@@ -211,12 +250,12 @@ namespace MerchantPortal.API.Repositories
             {
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
-                dto.SourceAccountId      = GetJsonString(root, "sourceAccountId", "SourceAccountId", "sourceAccount");
+                dto.SourceAccountId = GetJsonString(root, "sourceAccountId", "SourceAccountId", "sourceAccount");
                 dto.DestinationAccountId = GetJsonString(root, "destinationAccountId", "DestinationAccountId", "destinationAccount");
-                dto.Currency             = GetJsonString(root, "currency", "Currency");
-                dto.Remarks              = GetJsonString(root, "remarks", "Remarks", "narration", "Narration");
-                dto.ChannelReference     = GetJsonString(root, "channelReference", "ChannelReference");
-                dto.ChannelId            = GetJsonString(root, "channelId", "ChannelId");
+                dto.Currency = GetJsonString(root, "currency", "Currency");
+                dto.Remarks = GetJsonString(root, "remarks", "Remarks", "narration", "Narration");
+                dto.ChannelReference = GetJsonString(root, "channelReference", "ChannelReference");
+                dto.ChannelId = GetJsonString(root, "channelId", "ChannelId");
             }
             catch
             {
@@ -230,6 +269,37 @@ namespace MerchantPortal.API.Repositories
                 if (root.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String)
                     return prop.GetString();
             return null;
+        }
+
+        /// <summary>
+        /// Resolves the actual channel by checking the DB column first,
+        /// then falling back to ChannelId inside the RequestParam JSON.
+        /// </summary>
+        public static string ResolveChannel(ApiCall e)
+        {
+            if (!string.IsNullOrWhiteSpace(e.Channel))
+                return e.Channel;
+
+            var fromJson = ExtractChannelIdFromJson(e.RequestParam);
+            return fromJson ?? "UNKNOWN";
+        }
+
+        /// <summary>
+        /// Extracts ChannelId from the RequestParam JSON string.
+        /// </summary>
+        private static string? ExtractChannelIdFromJson(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
+            try
+            {
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                return GetJsonString(root, "channelId", "ChannelId");
+            }
+            catch
+            {
+                return null;
+            }
         }
     }
 }

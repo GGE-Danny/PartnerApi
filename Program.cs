@@ -1,6 +1,8 @@
 using MerchantPortal.API.Persistence;
 using MerchantPortal.API.Repositories;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.IdentityModel.Tokens;
 using Serilog;
 
 Log.Logger = new LoggerConfiguration()
@@ -33,11 +35,32 @@ try
     {
         options.AddPolicy("AllowFrontend", policy =>
         {
-            policy.WithOrigins("http://localhost:3000", "http://localhost:5173")
+            policy.WithOrigins(
+                    "http://localhost:3000",
+                    "http://localhost:5173",
+                    "http://localhost:8080")
                   .AllowAnyMethod()
                   .AllowAnyHeader();
         });
     });
+
+    builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.Authority = builder.Configuration["KeycloakSettings:Authority"];
+        options.Audience = builder.Configuration["KeycloakSettings:Audience"];
+        options.MetadataAddress = builder.Configuration["KeycloakSettings:MetadataAddress"];
+        options.RequireHttpsMetadata = builder.Configuration.GetValue<bool>("KeycloakSettings:RequireHttpsMetadata");
+
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateLifetime = true,
+            ValidIssuer = builder.Configuration["KeycloakSettings:Authority"]
+        };
+    });
+
 
     var app = builder.Build();
 
@@ -48,9 +71,9 @@ try
     }
 
     app.UseCors("AllowFrontend");
+    app.UseAuthentication();
     app.UseAuthorization();
     app.MapControllers();
-
     app.Run();
 }
 catch (Exception ex)

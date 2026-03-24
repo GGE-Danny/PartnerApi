@@ -1,10 +1,12 @@
 using MerchantPortal.API.DTOs;
 using MerchantPortal.API.Repositories;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using System.Text;
 
 namespace MerchantPortal.API.Controllers
 {
+    [Authorize]
     [ApiController]
     [Route("api/transactions")]
     public class TransactionController : ControllerBase

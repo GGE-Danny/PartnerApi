@@ -1,8 +1,11 @@
+
 using System;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using MerchantPortal.API.Repositories;
 
+[Authorize]
 [Route("api/[controller]")]
 [ApiController]
 public class BaseController<TEntity, TRepository> : ControllerBase
